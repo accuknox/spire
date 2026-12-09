@@ -152,15 +152,25 @@ func (m *manager) Initialize(ctx context.Context) error {
 	m.svidSyncBackoff = backoff.NewBackoff(m.clk, cache.SVIDSyncInterval)
 
 	err := m.synchronize(ctx)
-	if nodeutil.ShouldAgentReattest(err) {
+	switch {
+	case err == nil:
+		return nil
+	case nodeutil.ShouldAgentReattest(err):
 		m.c.Log.WithError(err).Error("Agent needs to re-attest: removing SVID and shutting down")
 		m.deleteSVID()
-	}
-	if nodeutil.ShouldAgentShutdown(err) {
+		return err
+	case nodeutil.ShouldAgentShutdown(err):
 		m.c.Log.WithError(err).Error("Agent is banned: removing SVID and shutting down")
 		m.deleteSVID()
+		return err
+	case rotationutil.X509Expired(m.clk.Now(), m.svid.State().SVID[0]):
+		return err
+	default:
+		// The server is unreachable but the stored SVID is still valid: start anyway and let runSynchronizer
+		// retry with backoff, so a restart during a control plane outage does not crash the agent.
+		m.c.Log.WithError(err).Error("Initial synchronization failed; will keep retrying")
+		return nil
 	}
-	return err
 }
 
 func (m *manager) Run(ctx context.Context) error {
