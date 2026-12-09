@@ -46,6 +46,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -83,6 +84,8 @@ func TestInitializationFailure(t *testing.T) {
 		SVIDStoreCache: storecache.New(&storecache.Config{TrustDomain: trustDomain, Log: testLogger}),
 	}
 	m := newManager(c)
+	// an unreachable server is only fatal once the stored SVID has expired
+	clk.Add(2 * time.Hour)
 	require.Error(t, m.Initialize(context.Background()))
 }
 
@@ -120,9 +123,10 @@ func TestStoreBundleOnStartup(t *testing.T) {
 		require.Equal(t, bundle.RootCAs(), []*x509.Certificate{ca})
 	})
 
-	require.Error(t, m.Initialize(context.Background()))
+	// No server is reachable but the SVID is valid, so initialization succeeds and keeps retrying the sync.
+	require.NoError(t, m.Initialize(context.Background()))
 
-	// Although init failed, the bundle should have been saved, because it should be
+	// Although the first sync failed, the bundle should have been saved, because it should be
 	// one of the first thing the manager does at initialization.
 	bundle, err := sto.LoadBundle()
 	if err != nil {
@@ -164,11 +168,10 @@ func TestStoreSVIDOnStartup(t *testing.T) {
 
 	m := newManager(c)
 
-	if err := m.Initialize(context.Background()); err == nil {
-		t.Fatal("manager was expected to fail during initialization")
-	}
+	// No server is reachable but the SVID is valid, so initialization succeeds and keeps retrying the sync.
+	require.NoError(t, m.Initialize(context.Background()))
 
-	// Although start failed, the SVID should have been saved, because it should be
+	// Although the first sync failed, the SVID should have been saved, because it should be
 	// one of the first thing the manager does at initialization.
 	svid, reattestable, err := sto.LoadSVID()
 	if err != nil {
@@ -1703,4 +1706,59 @@ func openStorage(t *testing.T, dir string) storage.Storage {
 	sto, err := storage.Open(dir, "", "", "")
 	require.NoError(t, err)
 	return sto
+}
+
+// A restart while the server is unreachable must not crash an agent whose stored SVID is still valid; an expired
+// SVID still fails startup.
+func TestInitializeServerUnavailable(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		elapsed time.Duration
+		wantErr bool
+	}{
+		{name: "valid SVID starts and keeps retrying", elapsed: 0},
+		{name: "expired SVID fails", elapsed: 2 * time.Hour, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := spiretest.TempDir(t)
+			km := fakeagentkeymanager.New(t, dir)
+			clk := clock.NewMock(t)
+			api := newMockAPI(t, &mockAPIConfig{
+				km: km,
+				getAuthorizedEntries: func(*mockAPI, int32, *entryv1.GetAuthorizedEntriesRequest) (*entryv1.GetAuthorizedEntriesResponse, error) {
+					return nil, status.Error(codes.Unavailable, "server unreachable")
+				},
+				clk: clk,
+			})
+			baseSVID, baseSVIDKey := api.newSVID(joinTokenID, time.Hour)
+			cat := fakeagentcatalog.New()
+			cat.SetKeyManager(km)
+			clk.Add(tt.elapsed)
+
+			m := newManager(&Config{
+				ServerAddr:       api.addr,
+				SVID:             baseSVID,
+				SVIDKey:          baseSVIDKey,
+				Log:              testLogger,
+				TrustDomain:      trustDomain,
+				Storage:          openStorage(t, dir),
+				Bundle:           api.bundle,
+				Metrics:          &telemetry.Blackhole{},
+				RotationInterval: time.Hour,
+				SyncInterval:     time.Hour,
+				Clk:              clk,
+				Catalog:          cat,
+				WorkloadKeyType:  workloadkey.ECP256,
+				SVIDStoreCache:   storecache.New(&storecache.Config{TrustDomain: trustDomain, Log: testLogger}),
+			})
+
+			err := m.Initialize(context.Background())
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, m.GetLastSync().IsZero(), "no successful sync yet")
+		})
+	}
 }
